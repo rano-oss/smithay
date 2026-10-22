@@ -72,9 +72,15 @@ where
             return;
         };
 
+        let filter_owns_repeat = self.arc.kbd_filter.lock().unwrap().is_some();
         let guard = self.arc.internal.lock().unwrap();
         if kbd.version() >= 4 {
-            kbd.repeat_info(guard.advertised_repeat_rate(kbd.version()), guard.repeat_delay);
+            let (rate, delay) = if filter_owns_repeat {
+                (0, 0)
+            } else {
+                (guard.advertised_repeat_rate(kbd.version()), guard.repeat_delay)
+            };
+            kbd.repeat_info(rate, delay);
         }
         if let Some((focused, serial)) = guard.focus.as_ref() {
             if focused.same_client_as(&kbd.id()) {

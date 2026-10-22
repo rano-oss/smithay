@@ -7,6 +7,7 @@ use downcast_rs::{Downcast, impl_downcast};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "wayland_frontend")]
 use std::sync::RwLock;
+#[cfg(feature = "wayland_frontend")]
 use std::time::Duration;
 use std::{
     default::Default,
@@ -267,6 +268,8 @@ pub(crate) struct KbdInternal<D: SeatHandler> {
     compositor_side_repeat: bool,
     led_mapping: LedMapping,
     pub(crate) led_state: LedState,
+    #[cfg(feature = "wayland_frontend")]
+    key_repeat_token: Option<RegistrationToken>,
 }
 
 // focus_hook does not implement debug, so we have to impl Debug manually
@@ -323,6 +326,8 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
             compositor_side_repeat: false,
             led_mapping,
             led_state,
+            #[cfg(feature = "wayland_frontend")]
+            key_repeat_token: None,
         })
     }
 
@@ -1362,6 +1367,8 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 trace!("No client currently focused");
             }
         });
+        #[cfg(feature = "wayland_frontend")]
+        self.manage_key_repeat(data, keycode, state, time);
     }
 
     /// Handle a compositor-side key repeat
@@ -1411,12 +1418,78 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         None
     }
 
+    /// Compositor-side key repeat while a keyboard filter is installed.
+    ///
+    /// Clients receive `repeat_info(0, 0)` for that period; requires [`SeatHandler::loop_handle`].
+    #[cfg(feature = "wayland_frontend")]
+    fn manage_key_repeat(&self, data: &mut D, keycode: Keycode, state: KeyState, time: InputTime) {
+        let Some(loop_handle) = data.loop_handle() else {
+            return;
+        };
+        // Check filter before taking `internal` (filter code may try_lock internal).
+        let filter_active = self.arc.kbd_filter.lock().unwrap().is_some();
+        let mut guard = self.arc.internal.lock().unwrap();
+        if let Some(token) = guard.key_repeat_token.take() {
+            loop_handle.remove(token);
+        }
+        if !filter_active || state != KeyState::Pressed || guard.repeat_rate <= 0 {
+            return;
+        }
+        let rate = guard.repeat_rate;
+        let delay = guard.repeat_delay;
+        if !guard.xkb.lock().unwrap().keymap.key_repeats(keycode) {
+            return;
+        }
+        let kbd = self.clone();
+        let interval_ms = 1000u32 / rate as u32;
+        let mut time_ms = time.millis().wrapping_add(delay as u32).wrapping_sub(interval_ms);
+        let token = loop_handle
+            .insert_source(
+                calloop::timer::Timer::from_duration(Duration::from_millis(delay as u64)),
+                move |_, _, data| {
+                    time_ms = time_ms.wrapping_add(interval_ms);
+                    if kbd.arc.kbd_filter.lock().unwrap().is_none() {
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
+                    let guard = kbd.arc.internal.lock().unwrap();
+                    if !guard.forwarded_pressed_keys.contains(&keycode) {
+                        return calloop::timer::TimeoutAction::Drop;
+                    }
+                    let focus = guard.focus.as_ref().map(|(f, _)| f.clone());
+                    drop(guard);
+                    if let Some(focus) = focus {
+                        let seat = kbd.get_seat(data);
+                        focus.repeat(
+                            &seat,
+                            data,
+                            keycode,
+                            SERIAL_COUNTER.next_serial(),
+                            InputTime::from_millis(time_ms),
+                        );
+                    }
+                    calloop::timer::TimeoutAction::ToDuration(Duration::from_millis(interval_ms as u64))
+                },
+            )
+            .unwrap();
+        guard.key_repeat_token = Some(token);
+    }
+
+    /// Re-advertise `repeat_info` after a keyboard filter is installed or removed.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) fn refresh_client_repeat_info(&self) {
+        let (rate, delay) = {
+            let guard = self.arc.internal.lock().unwrap();
+            (guard.repeat_rate, guard.repeat_delay)
+        };
+        self.change_repeat_info(rate, delay);
+    }
+
     /// Set the current focus of this keyboard
     ///
     /// If the new focus is different from the previous one, any previous focus
-    /// will be sent a [`wl_keyboard::Event::Leave`]
+    /// will be sent a [`wl_keyboard::Event::Leave`](wayland_server::protocol::wl_keyboard::Event::Leave)
     /// event, and if the new focus is not `None`,
-    /// a [`wl_keyboard::Event::Enter`] event will be sent.
+    /// a [`wl_keyboard::Event::Enter`](wayland_server::protocol::wl_keyboard::Event::Enter) event will be sent.
     #[instrument(level = "debug", parent = &self.arc.span, skip(self, data, focus), fields(focus = focus.is_some()))]
     pub fn set_focus(&self, data: &mut D, focus: Option<<D as SeatHandler>::KeyboardFocus>, serial: Serial) {
         self.run_grab_with_inner_handle(data, |data, handle, grab| {
@@ -1589,15 +1662,24 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// Send the current repeat info to all bound `wl_keyboard`s
     fn send_repeat_info(&self, internal: &KbdInternal<D>) {
         #[cfg(feature = "wayland_frontend")]
-        for kbd in &*self.arc.known_kbds.lock().unwrap() {
-            let Ok(kbd) = kbd.upgrade() else {
-                continue;
-            };
-            if kbd.version() >= 4 {
-                kbd.repeat_info(
-                    internal.advertised_repeat_rate(kbd.version()),
-                    internal.repeat_delay,
-                );
+        {
+            // While a keyboard filter is active, clients keep `(0, 0)`; the timer uses rate/delay.
+            let filter_owns_repeat = self.arc.kbd_filter.lock().unwrap().is_some();
+            for kbd in &*self.arc.known_kbds.lock().unwrap() {
+                let Ok(kbd) = kbd.upgrade() else {
+                    continue;
+                };
+                if kbd.version() >= 4 {
+                    let (rate, delay) = if filter_owns_repeat {
+                        (0, 0)
+                    } else {
+                        (
+                            internal.advertised_repeat_rate(kbd.version()),
+                            internal.repeat_delay,
+                        )
+                    };
+                    kbd.repeat_info(rate, delay);
+                }
             }
         }
         #[cfg(not(feature = "wayland_frontend"))]
@@ -1896,9 +1978,9 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
     /// Set the current focus of this keyboard
     ///
     /// If the new focus is different from the previous one, any previous focus
-    /// will be sent a [`wl_keyboard::Event::Leave`]
+    /// will be sent a [`wl_keyboard::Event::Leave`](wayland_server::protocol::wl_keyboard::Event::Leave)
     /// event, and if the new focus is not `None`,
-    /// a [`wl_keyboard::Event::Enter`] event will be sent.
+    /// a [`wl_keyboard::Event::Enter`](wayland_server::protocol::wl_keyboard::Event::Enter) event will be sent.
     pub fn set_focus(
         &mut self,
         data: &mut D,
