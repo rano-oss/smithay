@@ -460,6 +460,18 @@ pub(crate) struct KbdRc<D: SeatHandler> {
     pub(crate) active_keymap: RwLock<KeymapFileId>,
 }
 
+#[cfg(feature = "wayland_frontend")]
+impl<D: SeatHandler> KbdRc<D> {
+    pub(crate) fn repeat_info(&self) -> (i32, i32) {
+        if self.kbd_filter.lock().unwrap().is_some() {
+            (0, 0)
+        } else {
+            let guard = self.internal.lock().unwrap();
+            (guard.repeat_rate, guard.repeat_delay)
+        }
+    }
+}
+
 #[cfg(not(feature = "wayland_frontend"))]
 impl<D: SeatHandler> fmt::Debug for KbdRc<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1477,11 +1489,8 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// Re-advertise `repeat_info` after a keyboard filter is installed or removed.
     #[cfg(feature = "wayland_frontend")]
     pub(crate) fn refresh_client_repeat_info(&self) {
-        let (rate, delay) = {
-            let guard = self.arc.internal.lock().unwrap();
-            (guard.repeat_rate, guard.repeat_delay)
-        };
-        self.change_repeat_info(rate, delay);
+        let guard = self.arc.internal.lock().unwrap();
+        self.send_repeat_info(&guard);
     }
 
     /// Set the current focus of this keyboard
