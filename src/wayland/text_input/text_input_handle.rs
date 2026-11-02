@@ -9,8 +9,7 @@ use wayland_server::backend::{ClientId, ObjectId};
 use wayland_server::{Resource, protocol::wl_surface::WlSurface};
 
 use crate::input::SeatHandler;
-use crate::utils::{Client, Logical, Rectangle};
-use crate::wayland::compositor::CompositorHandler;
+use crate::utils::{Logical, Rectangle};
 use crate::wayland::{Dispatch2, input_method::InputMethodHandle, text_input::TextInputActivation};
 
 #[derive(Default, Debug)]
@@ -219,13 +218,12 @@ impl<D> Dispatch2<ZwpTextInputV3, D> for TextInputUserData
 where
     D: SeatHandler,
     D: TextInputActivation,
-    D: CompositorHandler,
     D: 'static,
 {
     fn request(
         &self,
         state: &mut D,
-        client: &wayland_server::Client,
+        _client: &wayland_server::Client,
         resource: &ZwpTextInputV3,
         request: zwp_text_input_v3::Request,
         _dhandle: &wayland_server::DisplayHandle,
@@ -290,14 +288,7 @@ where
                 pending_state.content_type = Some((hint, purpose));
             }
             zwp_text_input_v3::Request::SetCursorRectangle { x, y, width, height } => {
-                // Clients (notably Xwayland under set_client_scale) speak surface
-                // coords in client space; IM popup placement is logical.
-                let client_scale = state.client_compositor_state(client).client_scale();
-                let rect = Rectangle::<i32, Client>::new((x, y).into(), (width, height).into())
-                    .to_f64()
-                    .to_logical(client_scale)
-                    .to_i32_round();
-                pending_state.cursor_rectangle = Some(rect);
+                pending_state.cursor_rectangle = Some(Rectangle::new((x, y).into(), (width, height).into()));
             }
             zwp_text_input_v3::Request::SetAvailableActions { available_actions } => {
                 let valid = available_actions.len().is_multiple_of(4) && {
