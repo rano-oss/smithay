@@ -4,7 +4,7 @@ use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
     ChangeCause, ContentHint, ContentPurpose,
 };
 use wayland_protocols_experimental::text_input::v3::server::xx_text_input_v3 as xx_ti;
-use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{Client, protocol::wl_surface::WlSurface};
 
 use crate::{
     input::{Seat, SeatHandler},
@@ -93,6 +93,14 @@ impl InputMethodHandle {
     /// Indicates that an input method has grabbed a keyboard
     pub fn keyboard_grabbed(&self) -> bool {
         self.v2.keyboard_grabbed()
+    }
+
+    /// Client of the v2 input method that has grabbed the keyboard, if any.
+    ///
+    /// Used to avoid forwarding virtual-keyboard events from that same client
+    /// back into the grab (infinite loop with typical desktop IMEs).
+    pub fn keyboard_grab_client(&self) -> Option<Client> {
+        self.v2.keyboard_grab_client()
     }
 
     /// App id of the currently selected v3 input method instance, if any.
