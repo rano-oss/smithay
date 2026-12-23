@@ -22,7 +22,7 @@ pub(crate) use input_method_handle::{InputMethodUserData, InputMethodV3Handle};
 pub use input_method_popup_surface::{InputMethodPopupSurfaceUserData, PopupSurface, PopupSurfaceState};
 pub use positioner::{PositionerState, PositionerUserData};
 
-const MANAGER_VERSION: u32 = 3;
+const MANAGER_VERSION: u32 = 4;
 
 /// The role of the input method popup (xx).
 pub(crate) const INPUT_POPUP_SURFACE_ROLE: &str = "xx_input_popup_surface_v2";

@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::Action;
 use wayland_protocols_experimental::{
     input_method::v1::server::{
-        xx_input_method_v1::{self, XxInputMethodV1},
+        xx_input_method_v1::{self, ProtocolCompat, XxInputMethodV1},
         xx_input_popup_surface_v2::{PopupPositionMode, XxInputPopupSurfaceV2},
     },
     keyboard_filter::v3::server::xx_keyboard_filter_v1::XxKeyboardFilterV1,
@@ -244,6 +244,12 @@ impl InputMethodV3Handle {
     ) {
         self.with_instance(|im| {
             im.object.activate();
+            // Smithay bridges zwp_text_input_v3, so the IM sees v3 serial semantics.
+            // The event is part of the activate done-chain and is ignored by older binds.
+            if im.object.version() >= 3 {
+                im.object
+                    .announce_protocol_compat(ProtocolCompat::TextInputV3);
+            }
             im.object
                 .data::<InputMethodUserData<D>>()
                 .unwrap()
