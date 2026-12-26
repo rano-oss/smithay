@@ -344,6 +344,14 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
         serial: Serial,
         time: InputTime,
     ) {
+        if let Some(filter) = kbd_filter(seat) {
+            let (serial, time, key) = (serial.into(), time.millis(), key.raw_code().raw() - 8);
+            let keyboards = focused_kbds(seat, self);
+            for &state in repeat_key_states(&filter.im_keyboard) {
+                filter.key(serial, time, key, state, keyboards.clone());
+            }
+            return;
+        }
         for_each_focused_kbds(seat, self, |kbd| {
             // Older clients repeat keys themselves
             if kbd.version() >= 10 {
@@ -365,17 +373,6 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
         for_each_focused_kbds(seat, self, |kbd| send(&kbd));
         if let Some(filter) = kbd_filter(seat) {
             send(&filter.im_keyboard);
-        }
-    }
-
-    fn repeat(&self, seat: &Seat<D>, _data: &mut D, keycode: Keycode, serial: Serial, time: InputTime) {
-        let Some(filter) = kbd_filter(seat) else {
-            return;
-        };
-        let (serial, time, key) = (serial.into(), time.millis(), keycode.raw() - 8);
-        let keyboards = focused_kbds(seat, self);
-        for &state in repeat_key_states(&filter.im_keyboard) {
-            filter.key(serial, time, key, state, keyboards.clone());
         }
     }
 }

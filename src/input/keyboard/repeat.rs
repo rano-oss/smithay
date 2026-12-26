@@ -41,6 +41,8 @@ pub struct KeyRepeat<D: 'static> {
     loop_handle: LoopHandle<'static, D>,
     /// The timer and the key it repeats
     timer: Option<(RegistrationToken, Keycode)>,
+    /// Repeats for a keyboard filter, without compositor-side repeat being enabled
+    for_filter: bool,
 }
 
 impl<D> fmt::Debug for KeyRepeat<D> {
@@ -55,7 +57,14 @@ impl<D: SeatHandler + 'static> KeyRepeat<D> {
         Self {
             loop_handle,
             timer: None,
+            for_filter: false,
         }
+    }
+
+    pub(crate) fn for_filter(loop_handle: LoopHandle<'static, D>) -> Self {
+        let mut repeat = Self::new(loop_handle);
+        repeat.for_filter = true;
+        repeat
     }
 
     /// Start or stop key repeat for a key event
@@ -81,7 +90,7 @@ impl<D: SeatHandler + 'static> KeyRepeat<D> {
             return;
         }
 
-        if !keyboard.is_compositor_side_repeat_on() || !keyboard.key_repeats(keycode) {
+        if !(self.for_filter || keyboard.is_compositor_side_repeat_on()) || !keyboard.key_repeats(keycode) {
             return;
         }
 

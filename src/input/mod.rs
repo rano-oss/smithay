@@ -176,7 +176,7 @@ pub trait SeatHandler: Sized + 'static {
     /// Event loop handle used for compositor-side key repeat while a keyboard filter is active.
     ///
     /// Without this, filtered key holds will not repeat. Repeat events are delivered via
-    /// [`KeyboardTarget::repeat`].
+    /// [`KeyboardTarget::key_repeat`].
     fn loop_handle(&self) -> Option<calloop::LoopHandle<'static, Self>> {
         None
     }

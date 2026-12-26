@@ -2,14 +2,11 @@
 
 use crate::backend::input::{InputTime, KeyState};
 use crate::utils::{IsAlive, SERIAL_COUNTER, Serial};
-#[cfg(feature = "wayland_frontend")]
-use calloop::RegistrationToken;
 use downcast_rs::{Downcast, impl_downcast};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "wayland_frontend")]
 use std::sync::RwLock;
 #[cfg(feature = "wayland_frontend")]
-use std::time::Duration;
 use std::{
     default::Default,
     fmt, io,
@@ -37,6 +34,10 @@ mod xkb_config;
 pub use xkb_config::XkbConfig;
 
 pub mod repeat;
+#[cfg(feature = "wayland_frontend")]
+use repeat::KeyRepeat;
+#[cfg(feature = "wayland_frontend")]
+use std::cell::RefCell;
 
 /// Trait representing object that can receive keyboard interactions
 pub trait KeyboardTarget<D>: IsAlive + fmt::Debug + Send
@@ -68,8 +69,6 @@ where
     );
     /// Hold modifiers were changed on a keyboard from a given seat
     fn modifiers(&self, seat: &Seat<D>, data: &mut D, modifiers: ModifiersState, serial: Serial);
-    /// Compositor key repeat for a given seat.
-    fn repeat(&self, _seat: &Seat<D>, _data: &mut D, _keycode: Keycode, _serial: Serial, _time: InputTime) {}
     /// Keyboard focus of a given seat moved from another handler to this handler
     fn replace(
         &self,
@@ -267,8 +266,6 @@ pub(crate) struct KbdInternal<D: SeatHandler> {
     compositor_side_repeat: bool,
     led_mapping: LedMapping,
     pub(crate) led_state: LedState,
-    #[cfg(feature = "wayland_frontend")]
-    key_repeat_token: Option<RegistrationToken>,
 }
 
 // focus_hook does not implement debug, so we have to impl Debug manually
@@ -325,8 +322,6 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
             compositor_side_repeat: false,
             led_mapping,
             led_state,
-            #[cfg(feature = "wayland_frontend")]
-            key_repeat_token: None,
         })
     }
 
@@ -1447,61 +1442,43 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// Clients receive `repeat_info(0, 0)` for that period; requires [`SeatHandler::loop_handle`].
     #[cfg(feature = "wayland_frontend")]
     fn manage_key_repeat(&self, data: &mut D, keycode: Keycode, state: KeyState, time: InputTime) {
-        let (rate, delay, filter_active) = {
-            let input = self.arc.client_input.lock().unwrap();
-            (input.repeat_rate, input.repeat_delay, input.filter.is_some())
-        };
-        if !filter_active {
-            return;
-        }
         let Some(loop_handle) = data.loop_handle() else {
             return;
         };
+        // With compositor-side repeat enabled, the compositor drives repeats itself.
+        if self.is_compositor_side_repeat_on()
+            || (state == KeyState::Pressed && self.arc.client_input.lock().unwrap().filter.is_none())
+        {
+            return;
+        }
         let seat = self.get_seat(data);
-        let mut guard = self.arc.internal.lock().unwrap();
-        if let Some(token) = guard.key_repeat_token.take() {
-            loop_handle.remove(token);
-        }
-        if state != KeyState::Pressed || rate <= 0 {
+        let repeat = seat
+            .user_data()
+            .get_or_insert(|| RefCell::new(KeyRepeat::for_filter(loop_handle)));
+        let (kbd, seat_clone) = (self.clone(), seat.clone());
+        repeat
+            .borrow_mut()
+            .key_event(self, keycode, state, time, move |data, keycode, time| {
+                kbd.repeat_filtered(&seat_clone, data, keycode, time)
+            });
+    }
+
+    #[cfg(feature = "wayland_frontend")]
+    fn repeat_filtered(&self, seat: &Seat<D>, data: &mut D, keycode: Keycode, time: InputTime) {
+        if self.arc.client_input.lock().unwrap().filter.is_none() {
             return;
         }
-        if !guard.xkb.lock().unwrap().keymap.key_repeats(keycode) {
-            return;
+        let (focus, xkb) = {
+            let guard = self.arc.internal.lock().unwrap();
+            if !guard.forwarded_pressed_keys.contains(&keycode) {
+                return;
+            }
+            (guard.focus.as_ref().map(|(f, _)| f.clone()), guard.xkb.clone())
+        };
+        if let Some(focus) = focus {
+            let key = KeysymHandle { xkb: &xkb, keycode };
+            focus.key_repeat(seat, data, key, SERIAL_COUNTER.next_serial(), time);
         }
-        let kbd = self.clone();
-        let interval_ms = (1000u32 / rate as u32).max(1);
-        let mut time_ms = time.millis().wrapping_add(delay as u32).wrapping_sub(interval_ms);
-        let token = loop_handle
-            .insert_source(
-                calloop::timer::Timer::from_duration(Duration::from_millis(delay as u64)),
-                move |_, _, data| {
-                    time_ms = time_ms.wrapping_add(interval_ms);
-                    let focus = {
-                        let mut guard = kbd.arc.internal.lock().unwrap();
-                        if !guard.forwarded_pressed_keys.contains(&keycode) {
-                            guard.key_repeat_token = None;
-                            return calloop::timer::TimeoutAction::Drop;
-                        }
-                        guard.focus.as_ref().map(|(f, _)| f.clone())
-                    };
-                    if kbd.arc.client_input.lock().unwrap().filter.is_none() {
-                        kbd.arc.internal.lock().unwrap().key_repeat_token = None;
-                        return calloop::timer::TimeoutAction::Drop;
-                    }
-                    if let Some(focus) = focus {
-                        focus.repeat(
-                            &seat,
-                            data,
-                            keycode,
-                            SERIAL_COUNTER.next_serial(),
-                            InputTime::from_millis(time_ms),
-                        );
-                    }
-                    calloop::timer::TimeoutAction::ToDuration(Duration::from_millis(interval_ms as u64))
-                },
-            )
-            .unwrap();
-        guard.key_repeat_token = Some(token);
     }
 
     /// Update the client input state. If `f` returns `true`, re-advertise repeat info.
