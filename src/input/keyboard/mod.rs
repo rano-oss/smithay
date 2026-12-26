@@ -330,18 +330,6 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
         })
     }
 
-    /// The repeat rate to advertise to a `wl_keyboard` of the given version
-    ///
-    /// Rate 0 tells `wl_keyboard` v10+ clients that the compositor repeats keys.
-    #[cfg(feature = "wayland_frontend")]
-    pub(crate) fn advertised_repeat_rate(&self, version: u32) -> i32 {
-        if self.compositor_side_repeat && version >= 10 {
-            0
-        } else {
-            self.repeat_rate
-        }
-    }
-
     // Feed a key event from `source` into the shared seat state. Returns
     // `(modifiers_changed, leds_changed, is_transition)`.
     //
@@ -462,6 +450,9 @@ pub(crate) struct KbdRc<D: SeatHandler> {
 pub(crate) struct ClientInput {
     pub(crate) repeat_rate: i32,
     pub(crate) repeat_delay: i32,
+    /// Copy of [`KbdInternal::compositor_side_repeat`], so that repeat info can be
+    /// advertised without locking `internal`.
+    pub(crate) compositor_side_repeat: bool,
     #[cfg(feature = "wayland_frontend")]
     pub(crate) filter: Option<crate::wayland::keyboard_filter::KbdFilter>,
     #[cfg(feature = "wayland_frontend")]
@@ -470,9 +461,15 @@ pub(crate) struct ClientInput {
 
 #[cfg(feature = "wayland_frontend")]
 impl ClientInput {
-    pub(crate) fn client_repeat(&self) -> (i32, i32) {
+    /// The `(rate, delay)` to advertise to a `wl_keyboard` of the given version
+    ///
+    /// A filter advertises `(0, 0)` so clients do not repeat. Rate 0 also tells
+    /// `wl_keyboard` v10+ clients that the compositor repeats keys.
+    pub(crate) fn client_repeat(&self, version: u32) -> (i32, i32) {
         if self.filter.is_some() {
             (0, 0)
+        } else if self.compositor_side_repeat && version >= 10 {
+            (0, self.repeat_delay)
         } else {
             (self.repeat_rate, self.repeat_delay)
         }
@@ -871,6 +868,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 client_input: Mutex::new(ClientInput {
                     repeat_rate,
                     repeat_delay,
+                    compositor_side_repeat: false,
                     #[cfg(feature = "wayland_frontend")]
                     filter: None,
                     #[cfg(feature = "wayland_frontend")]
@@ -1508,16 +1506,13 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
     /// Update the client input state. If `f` returns `true`, re-advertise repeat info.
     ///
-    /// A filter advertises `(0, 0)` so clients do not repeat; otherwise the rate follows
-    /// [`KbdInternal::advertised_repeat_rate`], including `wl_keyboard` v10.
+    /// Must not lock `internal`: keyboard filters are (de)activated from focus changes,
+    /// which already hold it.
     pub(crate) fn update_client_input(&self, f: impl FnOnce(&mut ClientInput) -> bool) {
         let mut input = self.arc.client_input.lock().unwrap();
-        if !f(&mut input) {
-            return;
+        if f(&mut input) {
+            self.send_repeat_info(&input);
         }
-        drop(input);
-        let guard = self.arc.internal.lock().unwrap();
-        self.send_repeat_info(&guard);
     }
 
     /// Set the current focus of this keyboard
@@ -1671,12 +1666,10 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         let mut guard = self.arc.internal.lock().unwrap();
         guard.repeat_delay = delay;
         guard.repeat_rate = rate;
-        {
-            let mut input = self.arc.client_input.lock().unwrap();
-            input.repeat_delay = delay;
-            input.repeat_rate = rate;
-        }
-        self.send_repeat_info(&guard);
+        let mut input = self.arc.client_input.lock().unwrap();
+        input.repeat_delay = delay;
+        input.repeat_rate = rate;
+        self.send_repeat_info(&input);
     }
 
     /// Enable or disable compositor-side key repeat
@@ -1692,7 +1685,9 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
             return;
         }
         guard.compositor_side_repeat = enabled;
-        self.send_repeat_info(&guard);
+        let mut input = self.arc.client_input.lock().unwrap();
+        input.compositor_side_repeat = enabled;
+        self.send_repeat_info(&input);
     }
 
     /// Whether compositor-side key repeat is enabled
@@ -1701,30 +1696,19 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     }
 
     /// Send the current repeat info to all bound `wl_keyboard`s
-    fn send_repeat_info(&self, internal: &KbdInternal<D>) {
+    fn send_repeat_info(&self, input: &ClientInput) {
         #[cfg(feature = "wayland_frontend")]
-        {
-            // While a keyboard filter is active, clients keep `(0, 0)`; the timer uses rate/delay.
-            let filter_owns_repeat = self.arc.client_input.lock().unwrap().filter.is_some();
-            for kbd in &*self.arc.known_kbds.lock().unwrap() {
-                let Ok(kbd) = kbd.upgrade() else {
-                    continue;
-                };
-                if kbd.version() >= 4 {
-                    let (rate, delay) = if filter_owns_repeat {
-                        (0, 0)
-                    } else {
-                        (
-                            internal.advertised_repeat_rate(kbd.version()),
-                            internal.repeat_delay,
-                        )
-                    };
-                    kbd.repeat_info(rate, delay);
-                }
+        for kbd in &*self.arc.known_kbds.lock().unwrap() {
+            let Ok(kbd) = kbd.upgrade() else {
+                continue;
+            };
+            if kbd.version() >= 4 {
+                let (rate, delay) = input.client_repeat(kbd.version());
+                kbd.repeat_info(rate, delay);
             }
         }
         #[cfg(not(feature = "wayland_frontend"))]
-        let _ = internal;
+        let _ = input;
     }
 
     /// Access the [`Serial`] of the last `keyboard_enter` event, if that focus is still active.
@@ -2123,4 +2107,107 @@ impl<D: SeatHandler + 'static> KeyboardGrab<D> for DefaultGrab {
     }
 
     fn unset(&mut self, _data: &mut D) {}
+}
+
+#[cfg(all(test, feature = "wayland_frontend"))]
+mod focus_lock_tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::*;
+    use crate::input::{SeatState, pointer::*, touch::*};
+
+    struct State(SeatState<State>);
+
+    /// Changes the client input from the focus callbacks, as activating or
+    /// deactivating an input method's keyboard filter does.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Focus;
+
+    impl IsAlive for Focus {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    fn update_client_input(seat: &Seat<State>) {
+        seat.get_keyboard().unwrap().update_client_input(|_| true);
+    }
+
+    impl KeyboardTarget<State> for Focus {
+        fn enter(&self, seat: &Seat<State>, _: &mut State, _: Vec<KeysymHandle<'_>>, _: Serial) {
+            update_client_input(seat);
+        }
+        fn leave(&self, seat: &Seat<State>, _: &mut State, _: Serial) {
+            update_client_input(seat);
+        }
+        fn key(
+            &self,
+            _: &Seat<State>,
+            _: &mut State,
+            _: KeysymHandle<'_>,
+            _: KeyState,
+            _: Serial,
+            _: InputTime,
+        ) {
+        }
+        fn key_repeat(&self, _: &Seat<State>, _: &mut State, _: KeysymHandle<'_>, _: Serial, _: InputTime) {}
+        fn modifiers(&self, _: &Seat<State>, _: &mut State, _: ModifiersState, _: Serial) {}
+    }
+
+    impl PointerTarget<State> for Focus {
+        fn enter(&self, _: &Seat<State>, _: &mut State, _: &crate::input::pointer::MotionEvent) {}
+        fn motion(&self, _: &Seat<State>, _: &mut State, _: &crate::input::pointer::MotionEvent) {}
+        fn relative_motion(&self, _: &Seat<State>, _: &mut State, _: &RelativeMotionEvent) {}
+        fn button(&self, _: &Seat<State>, _: &mut State, _: &ButtonEvent) {}
+        fn axis(&self, _: &Seat<State>, _: &mut State, _: AxisFrame) {}
+        fn frame(&self, _: &Seat<State>, _: &mut State) {}
+        fn gesture_swipe_begin(&self, _: &Seat<State>, _: &mut State, _: &GestureSwipeBeginEvent) {}
+        fn gesture_swipe_update(&self, _: &Seat<State>, _: &mut State, _: &GestureSwipeUpdateEvent) {}
+        fn gesture_swipe_end(&self, _: &Seat<State>, _: &mut State, _: &GestureSwipeEndEvent) {}
+        fn gesture_pinch_begin(&self, _: &Seat<State>, _: &mut State, _: &GesturePinchBeginEvent) {}
+        fn gesture_pinch_update(&self, _: &Seat<State>, _: &mut State, _: &GesturePinchUpdateEvent) {}
+        fn gesture_pinch_end(&self, _: &Seat<State>, _: &mut State, _: &GesturePinchEndEvent) {}
+        fn gesture_hold_begin(&self, _: &Seat<State>, _: &mut State, _: &GestureHoldBeginEvent) {}
+        fn gesture_hold_end(&self, _: &Seat<State>, _: &mut State, _: &GestureHoldEndEvent) {}
+        fn leave(&self, _: &Seat<State>, _: &mut State, _: Serial, _: InputTime) {}
+    }
+
+    impl TouchTarget<State> for Focus {
+        fn down(&self, _: &Seat<State>, _: &mut State, _: &DownEvent) {}
+        fn up(&self, _: &Seat<State>, _: &mut State, _: &UpEvent) {}
+        fn motion(&self, _: &Seat<State>, _: &mut State, _: &crate::input::touch::MotionEvent) {}
+        fn frame(&self, _: &Seat<State>, _: &mut State, _: FrameMarker) {}
+        fn cancel(&self, _: &Seat<State>, _: &mut State, _: FrameMarker) {}
+        fn shape(&self, _: &Seat<State>, _: &mut State, _: &ShapeEvent) {}
+        fn orientation(&self, _: &Seat<State>, _: &mut State, _: &OrientationEvent) {}
+        fn last_frame(&self, _: &Seat<State>, _: &mut State) -> Option<FrameMarker> {
+            None
+        }
+    }
+
+    impl SeatHandler for State {
+        type KeyboardFocus = Focus;
+        type PointerFocus = Focus;
+        type TouchFocus = Focus;
+
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.0
+        }
+    }
+
+    #[test]
+    fn focus_change_may_update_client_input() {
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut state = State(SeatState::new());
+            let mut seat = state.0.new_seat("test");
+            let keyboard = seat.add_keyboard(XkbConfig::default(), 200, 25).unwrap();
+            keyboard.set_focus(&mut state, Some(Focus), SERIAL_COUNTER.next_serial());
+            keyboard.set_focus(&mut state, None, SERIAL_COUNTER.next_serial());
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("focus change deadlocked");
+    }
 }

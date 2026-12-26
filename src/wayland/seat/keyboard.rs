@@ -75,11 +75,7 @@ where
         let guard = self.arc.internal.lock().unwrap();
         let input = self.arc.client_input.lock().unwrap();
         if kbd.version() >= 4 {
-            let (rate, delay) = if input.filter.is_some() {
-                (0, 0)
-            } else {
-                (guard.advertised_repeat_rate(kbd.version()), guard.repeat_delay)
-            };
+            let (rate, delay) = input.client_repeat(kbd.version());
             kbd.repeat_info(rate, delay);
         }
         if let Some((focused, serial)) = guard.focus.as_ref() {
