@@ -6,7 +6,7 @@ use crate::backend::input::{
 #[cfg(feature = "backend_session")]
 use crate::backend::session::{AsErrno, Session};
 use input as libinput;
-use input::event;
+use input::{AsRaw, event};
 
 use std::{
     io,
@@ -606,6 +606,9 @@ impl InputBackend for LibinputInputBackend {
     type TabletToolProximityEvent = event::tablet_tool::TabletToolProximityEvent;
     type TabletToolTipEvent = event::tablet_tool::TabletToolTipEvent;
     type TabletToolButtonEvent = event::tablet_tool::TabletToolButtonEvent;
+    type TabletPadButtonEvent = event::tablet_pad::TabletPadButtonEvent;
+    type TabletPadRingEvent = event::tablet_pad::TabletPadRingEvent;
+    type TabletPadStripEvent = event::tablet_pad::TabletPadStripEvent;
 
     type SwitchToggleEvent = event::switch::SwitchToggleEvent;
 
@@ -709,6 +712,17 @@ impl EventSource for LibinputInputBackend {
     type Metadata = ();
     type Ret = ();
     type Error = io::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        // Safety: the context pointer is valid for the lifetime of `self.context`.
+        let next = unsafe { libinput::ffi::libinput_next_event_type(self.context.as_raw_mut()) };
+        if next == libinput::ffi::libinput_event_type_LIBINPUT_EVENT_NONE {
+            return Ok(None);
+        }
+        Ok(self.token.map(|token| (Readiness::EMPTY, token)))
+    }
 
     #[profiling::function]
     fn process_events<F>(&mut self, _: Readiness, token: Token, mut callback: F) -> io::Result<PostAction>
@@ -856,6 +870,19 @@ impl EventSource for LibinputInputBackend {
                         _ => {
                             trace!("Unknown libinput tablet event");
                         }
+                    },
+                    libinput::Event::TabletPad(tablet_event) => match tablet_event {
+                        event::TabletPadEvent::Button(event) => {
+                            callback(InputEvent::TabletPadButton { event }, &mut ());
+                        }
+                        event::TabletPadEvent::Ring(event) => {
+                            callback(InputEvent::TabletPadRing { event }, &mut ());
+                        }
+                        event::TabletPadEvent::Strip(event) => {
+                            callback(InputEvent::TabletPadStrip { event }, &mut ());
+                        }
+                        event::TabletPadEvent::Key(_) => {}
+                        _ => {}
                     },
                     libinput::Event::Switch(switch_event) => match switch_event {
                         event::SwitchEvent::Toggle(event) => {

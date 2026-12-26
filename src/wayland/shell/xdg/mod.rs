@@ -1614,6 +1614,8 @@ impl ToplevelSurface {
             // initial commit---we don't want to consider that as "got unmapped" and reset role.
             let got_unmapped = had_buffer_before && !has_buffer;
 
+            decoration::xdg_toplevel_pre_commit_hook(&states.cached_state, &mut role);
+
             if has_buffer {
                 let Some(last_acked) = role.last_acked.clone() else {
                     return Some((
@@ -1963,6 +1965,18 @@ impl PopupSurface {
         surface: &wl_surface::WlSurface,
     ) {
         let _span = trace_span!("xdg-popup pre-commit", surface = %surface.id()).entered();
+
+        // A client may destroy its xdg_popup and keep committing the wl_surface: GTK 4 does,
+        // attaching a null buffer when it hides a popover. The destroy reset the role data,
+        // parent included, and there is no xdg_popup left to check or to post an error on.
+        if !state
+            .xdg_shell_state()
+            .known_popups
+            .iter()
+            .any(|popup| popup.wl_surface == *surface)
+        {
+            return;
+        }
 
         let res = compositor::with_states(surface, |states| {
             let mut role = states

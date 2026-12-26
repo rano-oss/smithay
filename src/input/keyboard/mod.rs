@@ -6,6 +6,7 @@ use downcast_rs::{Downcast, impl_downcast};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "wayland_frontend")]
 use std::sync::RwLock;
+#[cfg(feature = "wayland_frontend")]
 use std::{
     default::Default,
     fmt, io,
@@ -17,7 +18,7 @@ use tracing::{debug, info, info_span, instrument, trace};
 use xkbcommon::xkb::ffi::XKB_STATE_LAYOUT_EFFECTIVE;
 pub use xkbcommon::xkb::{self, ContextFlags, Keycode, Keysym, keysyms};
 
-use super::{GrabStatus, Seat, SeatHandler};
+use super::{Grab, GrabOp, Seat, SeatHandler};
 
 #[cfg(feature = "wayland_frontend")]
 use wayland_server::{Resource, Weak};
@@ -31,6 +32,12 @@ pub use modifiers_state::{ModifiersState, SerializedMods};
 
 mod xkb_config;
 pub use xkb_config::XkbConfig;
+
+pub mod repeat;
+#[cfg(feature = "wayland_frontend")]
+use repeat::KeyRepeat;
+#[cfg(feature = "wayland_frontend")]
+use std::cell::RefCell;
 
 /// Trait representing object that can receive keyboard interactions
 pub trait KeyboardTarget<D>: IsAlive + fmt::Debug + Send
@@ -48,6 +55,15 @@ where
         data: &mut D,
         key: KeysymHandle<'_>,
         state: KeyState,
+        serial: Serial,
+        time: InputTime,
+    );
+    /// A key held on a keyboard from a given seat is being repeated by the compositor
+    fn key_repeat(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        key: KeysymHandle<'_>,
         serial: Serial,
         time: InputTime,
     );
@@ -238,13 +254,18 @@ pub(crate) struct KbdInternal<D: SeatHandler> {
     pub(crate) pressed_keys: HashSet<Keycode>,
     pub(crate) key_sources: HashMap<Keycode, HashSet<KeyboardSource>>,
     pub(crate) forwarded_pressed_keys: HashSet<Keycode>,
+    /// Keys that the focused client considers pressed
+    ///
+    /// Unlike `forwarded_pressed_keys`, this excludes presses swallowed by a grab.
+    /// Updated on focus change as well, as the new focus receives the held keys in `enter`.
+    delivered_pressed_keys: HashSet<Keycode>,
     pub(crate) mods_state: ModifiersState,
     xkb: Arc<Mutex<Xkb>>,
     pub(crate) repeat_rate: i32,
     pub(crate) repeat_delay: i32,
+    compositor_side_repeat: bool,
     led_mapping: LedMapping,
     pub(crate) led_state: LedState,
-    grab: GrabStatus<dyn KeyboardGrab<D>>,
 }
 
 // focus_hook does not implement debug, so we have to impl Debug manually
@@ -255,17 +276,15 @@ impl<D: SeatHandler> fmt::Debug for KbdInternal<D> {
             .field("pending_focus", &self.pending_focus)
             .field("pressed_keys", &self.pressed_keys)
             .field("forwarded_pressed_keys", &self.forwarded_pressed_keys)
+            .field("delivered_pressed_keys", &self.delivered_pressed_keys)
             .field("mods_state", &self.mods_state)
             .field("xkb", &self.xkb)
             .field("repeat_rate", &self.repeat_rate)
             .field("repeat_delay", &self.repeat_delay)
+            .field("compositor_side_repeat", &self.compositor_side_repeat)
             .finish()
     }
 }
-
-// This is OK because all parts of `xkb` will remain on the
-// same thread
-unsafe impl<D: SeatHandler> Send for KbdInternal<D> {}
 
 impl<D: SeatHandler + 'static> KbdInternal<D> {
     fn new(
@@ -291,6 +310,7 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
             pressed_keys: HashSet::new(),
             key_sources: HashMap::new(),
             forwarded_pressed_keys: HashSet::new(),
+            delivered_pressed_keys: HashSet::new(),
             mods_state: ModifiersState::default(),
             xkb: Arc::new(Mutex::new(Xkb {
                 context,
@@ -299,9 +319,9 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
             })),
             repeat_rate,
             repeat_delay,
+            compositor_side_repeat: false,
             led_mapping,
             led_state,
-            grab: GrabStatus::None,
         })
     }
 
@@ -376,46 +396,19 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
         transitioned
     }
 
-    fn with_grab<F>(&mut self, data: &mut D, seat: &Seat<D>, f: F)
-    where
-        F: FnOnce(&mut D, &mut KeyboardInnerHandle<'_, D>, &mut dyn KeyboardGrab<D>),
-    {
-        let mut grab = std::mem::replace(&mut self.grab, GrabStatus::Borrowed);
-        match grab {
-            GrabStatus::Borrowed => panic!("Accessed a keyboard grab from within a keyboard grab access."),
-            GrabStatus::Active(_, ref mut handler) => {
-                // If this grab is associated with a surface that is no longer alive, discard it
-                if let Some(ref surface) = handler.start_data().focus {
-                    if !surface.alive() {
-                        handler.unset(data);
-                        self.grab = GrabStatus::None;
-                        f(
-                            data,
-                            &mut KeyboardInnerHandle { inner: self, seat },
-                            &mut DefaultGrab,
-                        );
-                        return;
-                    }
-                }
-                f(
-                    data,
-                    &mut KeyboardInnerHandle { inner: self, seat },
-                    &mut **handler,
-                );
-            }
-            GrabStatus::None => {
-                f(
-                    data,
-                    &mut KeyboardInnerHandle { inner: self, seat },
-                    &mut DefaultGrab,
-                );
-            }
-        }
-
-        if let GrabStatus::Borrowed = self.grab {
-            // the grab has not been ended nor replaced, put it back in place
-            self.grab = grab;
-        }
+    /// The forwarded held keys and modifier state to announce to a newly-focused target on a
+    /// focus change, from the seat's shared state.
+    fn focus_enter_state(&self) -> (Vec<KeysymHandle<'_>>, ModifiersState) {
+        (
+            self.forwarded_pressed_keys
+                .iter()
+                .map(|keycode| KeysymHandle {
+                    xkb: &self.xkb,
+                    keycode: *keycode,
+                })
+                .collect(),
+            self.mods_state,
+        )
     }
 }
 
@@ -432,10 +425,14 @@ pub enum Error {
 
 pub(crate) struct KbdRc<D: SeatHandler> {
     pub(crate) internal: Mutex<KbdInternal<D>>,
+    // NOTE: If both grab and internal mutex are held, grab should be acquired first.
+    // And internal mutex should not be held over a callback.
+    grab: Mutex<Option<Grab<dyn KeyboardGrab<D>>>>,
     #[cfg(feature = "wayland_frontend")]
     pub(crate) keymap: Mutex<KeymapFile>,
     #[cfg(feature = "wayland_frontend")]
     pub(crate) known_kbds: Mutex<Vec<Weak<wayland_server::protocol::wl_keyboard::WlKeyboard>>>,
+    pub(crate) client_input: Mutex<ClientInput>,
     #[cfg(feature = "wayland_frontend")]
     pub(crate) last_enter: Mutex<Option<Serial>>,
     pub(crate) span: tracing::Span,
@@ -443,10 +440,45 @@ pub(crate) struct KbdRc<D: SeatHandler> {
     pub(crate) active_keymap: RwLock<KeymapFileId>,
 }
 
+/// Lock order: `internal` -> `client_input` -> `known_kbds`.
+#[derive(Debug)]
+pub(crate) struct ClientInput {
+    pub(crate) repeat_rate: i32,
+    pub(crate) repeat_delay: i32,
+    /// Copy of [`KbdInternal::compositor_side_repeat`], so that repeat info can be
+    /// advertised without locking `internal`.
+    pub(crate) compositor_side_repeat: bool,
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) filter: Option<crate::wayland::keyboard_filter::KbdFilter>,
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) pending_filter_keys: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl ClientInput {
+    /// The `(rate, delay)` to advertise to a `wl_keyboard` of the given version
+    ///
+    /// A filter advertises `(0, 0)` so clients do not repeat. Rate 0 also tells
+    /// `wl_keyboard` v10+ clients that the compositor repeats keys.
+    pub(crate) fn client_repeat(&self, version: u32) -> (i32, i32) {
+        if self.filter.is_some() {
+            (0, 0)
+        } else if self.compositor_side_repeat && version >= 10 {
+            (0, self.repeat_delay)
+        } else {
+            (self.repeat_rate, self.repeat_delay)
+        }
+    }
+}
+
 #[cfg(not(feature = "wayland_frontend"))]
 impl<D: SeatHandler> fmt::Debug for KbdRc<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KbdRc").field("internal", &self.internal).finish()
+        f.debug_struct("KbdRc")
+            .field("internal", &self.internal)
+            .field("grab", &self.grab)
+            .field("client_input", &self.client_input)
+            .finish()
     }
 }
 
@@ -455,7 +487,9 @@ impl<D: SeatHandler> fmt::Debug for KbdRc<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KbdRc")
             .field("internal", &self.internal)
+            .field("grab", &self.grab)
             .field("keymap", &self.keymap)
+            .field("client_input", &self.client_input)
             .field("known_kbds", &self.known_kbds)
             .field("last_enter", &self.last_enter)
             .finish()
@@ -466,6 +500,13 @@ impl<D: SeatHandler> fmt::Debug for KbdRc<D> {
 pub struct KeysymHandle<'a> {
     xkb: &'a Mutex<Xkb>,
     keycode: Keycode,
+}
+
+impl<'a> KeysymHandle<'a> {
+    /// Create a new keymap handle for given xkb mutex and keycode
+    pub fn new(xkb: &'a Mutex<Xkb>, keycode: Keycode) -> Self {
+        Self { xkb, keycode }
+    }
 }
 
 impl fmt::Debug for KeysymHandle<'_> {
@@ -697,7 +738,7 @@ impl<D: SeatHandler + 'static> Clone for GrabStartData<D> {
 /// When your grab ends (either as you requested it or if it was forcefully cancelled by the server),
 /// the struct implementing this trait will be dropped. As such you should put clean-up logic in the destructor,
 /// rather than trying to guess when the grab will end.
-pub trait KeyboardGrab<D: SeatHandler>: Downcast {
+pub trait KeyboardGrab<D: SeatHandler>: Send + Downcast {
     /// An input was reported.
     ///
     /// `modifiers` are only passed when their state actually changes. The modifier must be
@@ -710,6 +751,20 @@ pub trait KeyboardGrab<D: SeatHandler>: Downcast {
         keycode: Keycode,
         state: KeyState,
         modifiers: Option<ModifiersState>,
+        serial: Serial,
+        time: InputTime,
+    );
+
+    /// A compositor-side key repeat was reported.
+    ///
+    /// Call [`KeyboardInnerHandle::input_repeat`] to forward it to the focused client.
+    /// A grab that swallows key presses in [`KeyboardGrab::input`] should likely swallow
+    /// their repeats too.
+    fn input_repeat(
+        &mut self,
+        data: &mut D,
+        handle: &mut KeyboardInnerHandle<'_, D>,
+        keycode: Keycode,
         serial: Serial,
         time: InputTime,
     );
@@ -781,11 +836,10 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         let _guard = span.enter();
 
         info!("Initializing a xkbcommon handler with keymap query");
-        let internal =
-            KbdInternal::new(xkb_config, repeat_rate, repeat_delay, context_flags).map_err(|_| {
-                debug!("Loading keymap failed");
-                Error::BadKeymap
-            })?;
+        let internal = KbdInternal::new(xkb_config, repeat_rate, repeat_delay, context_flags).map_err(|_| {
+            debug!("Loading keymap failed");
+            Error::BadKeymap
+        })?;
 
         let xkb = internal.xkb.lock().unwrap();
 
@@ -800,11 +854,21 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         drop(_guard);
         Ok(Self {
             arc: Arc::new(KbdRc {
+                internal: Mutex::new(internal),
+                grab: Mutex::new(None),
                 #[cfg(feature = "wayland_frontend")]
                 keymap: Mutex::new(keymap_file),
-                internal: Mutex::new(internal),
                 #[cfg(feature = "wayland_frontend")]
                 known_kbds: Mutex::new(Vec::new()),
+                client_input: Mutex::new(ClientInput {
+                    repeat_rate,
+                    repeat_delay,
+                    compositor_side_repeat: false,
+                    #[cfg(feature = "wayland_frontend")]
+                    filter: None,
+                    #[cfg(feature = "wayland_frontend")]
+                    pending_filter_keys: None,
+                }),
                 #[cfg(feature = "wayland_frontend")]
                 last_enter: Mutex::new(None),
                 #[cfg(feature = "wayland_frontend")]
@@ -815,18 +879,18 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     }
 
     #[cfg(feature = "wayland_frontend")]
-    #[instrument(parent = &self.arc.span, skip(self, data, keymap))]
+    #[instrument(parent = &self.arc.span, skip(self, data, keymap_file))]
     pub(crate) fn change_keymap(
         &self,
         data: &mut D,
         focus: &Option<&mut <D as SeatHandler>::KeyboardFocus>,
-        keymap: &xkb::Keymap,
+        keymap_file: KeymapFile,
         mods: ModifiersState,
     ) {
-        let mut keymap_file = self.arc.keymap.lock().unwrap();
-        keymap_file.change_keymap(keymap);
+        let mut keymap_file_lock = self.arc.keymap.lock().unwrap();
+        *keymap_file_lock = keymap_file;
 
-        self.send_keymap(data, focus, &keymap_file, mods);
+        self.send_keymap(data, focus, &keymap_file_lock, mods);
     }
 
     /// Send a new wl_keyboard keymap, without updating the internal keymap.
@@ -879,7 +943,15 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         true
     }
 
-    fn update_xkb_state(&self, data: &mut D, keymap: xkb::Keymap) {
+    fn update_xkb_state(
+        &self,
+        data: &mut D,
+        keymap: xkb::Keymap,
+        #[cfg(feature = "wayland_frontend")] keymap_file: Option<KeymapFile>,
+    ) {
+        #[cfg(feature = "wayland_frontend")]
+        let keymap_file = keymap_file.unwrap_or_else(|| KeymapFile::new(&keymap));
+
         let mut internal = self.arc.internal.lock().unwrap();
 
         let mut state = xkb::State::new(&keymap);
@@ -906,7 +978,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         };
 
         #[cfg(feature = "wayland_frontend")]
-        self.change_keymap(data, &focus, &keymap, mods);
+        self.change_keymap(data, &focus, keymap_file, mods);
 
         if leds_changed {
             let led_state = internal.led_state;
@@ -932,7 +1004,34 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
             debug!("Loading keymap from string failed");
             Error::BadKeymap
         })?;
-        self.update_xkb_state(data, keymap);
+        self.update_xkb_state(
+            data,
+            keymap,
+            #[cfg(feature = "wayland_frontend")]
+            None,
+        );
+        Ok(())
+    }
+
+    /// Change the [`Keymap`](xkb::Keymap) used by the keyboard.
+    ///
+    /// The input is a [`KeymapFile`] in XKB_KEYMAP_FORMAT_TEXT_V1 format.
+    #[cfg(feature = "wayland_frontend")]
+    pub fn set_keymap_from_keymap_file(&self, data: &mut D, keymap_file: KeymapFile) -> Result<(), Error> {
+        // Construct the Keymap internally instead of accepting one as input
+        // because libxkbcommon is not thread-safe.
+        let keymap = xkb::Keymap::new_from_string(
+            &self.arc.internal.lock().unwrap().xkb.lock().unwrap().context,
+            // TODO: Shouldn't require cloning allocation: https://github.com/rust-x-bindings/xkbcommon-rs/pull/75
+            keymap_file.as_str().to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .ok_or_else(|| {
+            debug!("Loading keymap from string failed");
+            Error::BadKeymap
+        })?;
+        self.update_xkb_state(data, keymap, Some(keymap_file));
         Ok(())
     }
 
@@ -944,7 +1043,12 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 debug!("Loading keymap from XkbConfig failed");
                 Error::BadKeymap
             })?;
-        self.update_xkb_state(data, keymap);
+        self.update_xkb_state(
+            data,
+            keymap,
+            #[cfg(feature = "wayland_frontend")]
+            None,
+        );
         Ok(())
     }
 
@@ -989,24 +1093,31 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         result
     }
 
+    /// Get [`KeymapFile`] containing the active keymap, as `XKB_KEYMAP_FORMAT_TEXT_V1`.
+    #[cfg(feature = "wayland_frontend")]
+    pub fn keymap_file(&self) -> KeymapFile {
+        self.arc.keymap.lock().unwrap().clone()
+    }
+
     /// Change the current grab on this keyboard to the provided grab
     ///
     /// Overwrites any current grab.
     pub fn set_grab<G: KeyboardGrab<D> + 'static>(&self, data: &mut D, grab: G, serial: Serial) {
-        let mut inner = self.arc.internal.lock().unwrap();
-        if let GrabStatus::Active(_, handler) = &mut inner.grab {
-            handler.unset(data);
+        let mut grab_lock = self.arc.grab.lock().unwrap();
+        if let Some(mut grab) = grab_lock.take() {
+            grab.handler.unset(data);
         }
-        inner.grab = GrabStatus::Active(serial, Box::new(grab));
+        *grab_lock = Some(Grab {
+            serial,
+            handler: Box::new(grab),
+        });
     }
 
     /// Remove any current grab on this keyboard, resetting it to the default behavior
     pub fn unset_grab(&self, data: &mut D) {
-        let mut inner = self.arc.internal.lock().unwrap();
-        if let GrabStatus::Active(_, handler) = &mut inner.grab {
-            handler.unset(data);
+        if let Some(mut grab) = self.arc.grab.lock().unwrap().take() {
+            grab.handler.unset(data);
         }
-        inner.grab = GrabStatus::None;
     }
 
     /// Check if this keyboard is currently grabbed with this serial
@@ -1016,8 +1127,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
     /// Check if this keyboard is currently being grabbed
     pub fn is_grabbed(&self) -> bool {
-        let guard = self.arc.internal.lock().unwrap();
-        !matches!(guard.grab, GrabStatus::None)
+        self.arc.grab.lock().unwrap().is_some()
     }
 
     /// Returns the start data for the grab, if any.
@@ -1027,12 +1137,42 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
     /// Calls `f` with the active grab, if any.
     pub fn with_grab<T>(&self, f: impl FnOnce(Serial, &dyn KeyboardGrab<D>) -> T) -> Option<T> {
-        let guard = self.arc.internal.lock().unwrap();
-        if let GrabStatus::Active(s, g) = &guard.grab {
-            Some(f(*s, &**g))
-        } else {
-            None
+        let grab = self.arc.grab.lock().unwrap();
+        grab.as_ref().map(|grab| f(grab.serial, &*grab.handler))
+    }
+
+    /// Run function on grab, with inner handle
+    fn run_grab_with_inner_handle<F>(&self, data: &mut D, f: F)
+    where
+        F: FnOnce(&mut D, &mut KeyboardInnerHandle<'_, D>, &mut dyn KeyboardGrab<D>),
+    {
+        let mut grab = self.arc.grab.lock().unwrap();
+
+        // If this grab is associated with a surface that is no longer alive, discard it
+        if let Some(Grab { serial: _, handler }) = &mut *grab
+            && let Some(focus) = &handler.start_data().focus
+            && !focus.alive()
+        {
+            handler.unset(data);
+            *grab = None;
         }
+
+        let handler = if let Some(Grab { serial: _, handler }) = &mut *grab {
+            &mut **handler
+        } else {
+            &mut DefaultGrab
+        };
+
+        let seat = self.get_seat(data);
+        let mut inner_handle = KeyboardInnerHandle {
+            inner: &self.arc.internal,
+            grab_op: GrabOp::Keep,
+            seat: &seat,
+        };
+
+        f(data, &mut inner_handle, handler);
+
+        inner_handle.grab_op.apply(&mut grab);
     }
 
     /// Handle a keystroke
@@ -1213,38 +1353,142 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         mods_changed: bool,
         bypass_grab: bool,
     ) {
-        let mut guard = self.arc.internal.lock().unwrap();
-        match state {
-            KeyState::Pressed => {
-                guard.forwarded_pressed_keys.insert(keycode);
-            }
-            KeyState::Released => {
-                guard.forwarded_pressed_keys.remove(&keycode);
-            }
-        };
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
+            let mut inner = handle.inner.lock().unwrap();
+            let has_focus = inner.focus.is_some();
 
-        // forward to client if no keybinding is triggered.
-        // Modifiers are only sent when the shared seat state actually changed; the client
-        // resolves the following key event against them, so they must precede the key (handled
-        // in `KeyboardInnerHandle::input`).
-        let seat = self.get_seat(data);
-        let mods = guard.mods_state;
-        let modifiers = mods_changed.then_some(mods);
-        if bypass_grab {
-            let mut handle = KeyboardInnerHandle {
-                inner: &mut guard,
-                seat: &seat,
+            match state {
+                KeyState::Pressed => {
+                    inner.forwarded_pressed_keys.insert(keycode);
+                }
+                KeyState::Released => {
+                    inner.forwarded_pressed_keys.remove(&keycode);
+                    inner.delivered_pressed_keys.remove(&keycode);
+                }
             };
-            DefaultGrab.input(data, &mut handle, keycode, state, modifiers, serial, time);
-        } else {
-            guard.with_grab(data, &seat, |data, handle, grab| {
+
+            // forward to client if no keybinding is triggered.
+            // Modifiers are only sent when the shared seat state actually changed; the client
+            // resolves the following key event against them, so they must precede the key (handled
+            // in `KeyboardInnerHandle::input`).
+            let mods = inner.mods_state;
+            let modifiers = mods_changed.then_some(mods);
+            drop(inner);
+            if bypass_grab {
+                DefaultGrab.input(data, handle, keycode, state, modifiers, serial, time);
+            } else {
                 grab.input(data, handle, keycode, state, modifiers, serial, time);
-            });
+            }
+
+            if has_focus {
+                trace!("Input forwarded to client");
+            } else {
+                trace!("No client currently focused");
+            }
+        });
+        #[cfg(feature = "wayland_frontend")]
+        self.manage_key_repeat(data, keycode, state, time);
+    }
+
+    /// Handle a compositor-side key repeat
+    ///
+    /// Works like [`KeyboardHandle::input`], but does not change the keyboard state.
+    /// Does nothing unless [`KeyboardHandle::set_compositor_side_repeat`] is enabled.
+    /// The repeat is forwarded to the focused client via [`KeyboardTarget::key_repeat`].
+    ///
+    /// Usually called from the callback passed to [`repeat::KeyRepeat::key_event`].
+    #[instrument(level = "trace", parent = &self.arc.span, skip(self, data, filter))]
+    pub fn input_repeat<T, F>(
+        &self,
+        data: &mut D,
+        keycode: Keycode,
+        serial: Serial,
+        time: InputTime,
+        filter: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(&mut D, &ModifiersState, KeysymHandle<'_>) -> FilterResult<T>,
+    {
+        trace!("Handling key repeat");
+
+        let guard = self.arc.internal.lock().unwrap();
+        if !guard.compositor_side_repeat {
+            tracing::warn!("Key repeat ignored, compositor-side repeat is not enabled on this keyboard");
+            return None;
         }
-        if guard.focus.is_some() {
-            trace!("Input forwarded to client");
-        } else {
-            trace!("No client currently focused");
+
+        if !guard.pressed_keys.contains(&keycode) {
+            debug!(?keycode, "Key repeat ignored, the key is not pressed");
+            return None;
+        }
+        let mods_state = guard.mods_state;
+        let xkb = guard.xkb.clone();
+        std::mem::drop(guard);
+
+        let key_handle = KeysymHandle { xkb: &xkb, keycode };
+        if let FilterResult::Intercept(val) = filter(data, &mods_state, key_handle) {
+            trace!("Key repeat was intercepted by filter");
+            return Some(val);
+        }
+
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
+            grab.input_repeat(data, handle, keycode, serial, time);
+        });
+        None
+    }
+
+    /// Compositor-side key repeat while a keyboard filter is installed.
+    ///
+    /// Clients receive `repeat_info(0, 0)` for that period; requires [`SeatHandler::loop_handle`].
+    #[cfg(feature = "wayland_frontend")]
+    fn manage_key_repeat(&self, data: &mut D, keycode: Keycode, state: KeyState, time: InputTime) {
+        let Some(loop_handle) = data.loop_handle() else {
+            return;
+        };
+        // With compositor-side repeat enabled, the compositor drives repeats itself.
+        if self.is_compositor_side_repeat_on()
+            || (state == KeyState::Pressed && self.arc.client_input.lock().unwrap().filter.is_none())
+        {
+            return;
+        }
+        let seat = self.get_seat(data);
+        let repeat = seat
+            .user_data()
+            .get_or_insert(|| RefCell::new(KeyRepeat::for_filter(loop_handle)));
+        let (kbd, seat_clone) = (self.clone(), seat.clone());
+        repeat
+            .borrow_mut()
+            .key_event(self, keycode, state, time, move |data, keycode, time| {
+                kbd.repeat_filtered(&seat_clone, data, keycode, time)
+            });
+    }
+
+    #[cfg(feature = "wayland_frontend")]
+    fn repeat_filtered(&self, seat: &Seat<D>, data: &mut D, keycode: Keycode, time: InputTime) {
+        if self.arc.client_input.lock().unwrap().filter.is_none() {
+            return;
+        }
+        let (focus, xkb) = {
+            let guard = self.arc.internal.lock().unwrap();
+            if !guard.forwarded_pressed_keys.contains(&keycode) {
+                return;
+            }
+            (guard.focus.as_ref().map(|(f, _)| f.clone()), guard.xkb.clone())
+        };
+        if let Some(focus) = focus {
+            let key = KeysymHandle { xkb: &xkb, keycode };
+            focus.key_repeat(seat, data, key, SERIAL_COUNTER.next_serial(), time);
+        }
+    }
+
+    /// Update the client input state. If `f` returns `true`, re-advertise repeat info.
+    ///
+    /// Must not lock `internal`: keyboard filters are (de)activated from focus changes,
+    /// which already hold it.
+    pub(crate) fn update_client_input(&self, f: impl FnOnce(&mut ClientInput) -> bool) {
+        let mut input = self.arc.client_input.lock().unwrap();
+        if f(&mut input) {
+            self.send_repeat_info(&input);
         }
     }
 
@@ -1256,10 +1500,8 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// a [`wl_keyboard::Event::Enter`](wayland_server::protocol::wl_keyboard::Event::Enter) event will be sent.
     #[instrument(level = "debug", parent = &self.arc.span, skip(self, data, focus), fields(focus = focus.is_some()))]
     pub fn set_focus(&self, data: &mut D, focus: Option<<D as SeatHandler>::KeyboardFocus>, serial: Serial) {
-        let mut guard = self.arc.internal.lock().unwrap();
-        guard.pending_focus.clone_from(&focus);
-        let seat = self.get_seat(data);
-        guard.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
+            handle.inner.lock().unwrap().pending_focus.clone_from(&focus);
             grab.set_focus(data, handle, focus, serial);
         });
     }
@@ -1381,21 +1623,69 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         self.arc.internal.lock().unwrap().focus.is_some()
     }
 
+    /// The repeat info configured for this keyboard, as `(rate, delay)`
+    ///
+    /// `rate` is in repeats per second, `delay` in milliseconds.
+    pub fn repeat_info(&self) -> (i32, i32) {
+        let guard = self.arc.internal.lock().unwrap();
+        (guard.repeat_rate, guard.repeat_delay)
+    }
+
+    /// Whether the given key should repeat when held, according to the current keymap
+    pub fn key_repeats(&self, keycode: Keycode) -> bool {
+        let guard = self.arc.internal.lock().unwrap();
+        guard.xkb.lock().unwrap().keymap.key_repeats(keycode)
+    }
+
     /// Change the repeat info configured for this keyboard
     #[instrument(parent = &self.arc.span, skip(self))]
     pub fn change_repeat_info(&self, rate: i32, delay: i32) {
         let mut guard = self.arc.internal.lock().unwrap();
         guard.repeat_delay = delay;
         guard.repeat_rate = rate;
+        let mut input = self.arc.client_input.lock().unwrap();
+        input.repeat_delay = delay;
+        input.repeat_rate = rate;
+        self.send_repeat_info(&input);
+    }
+
+    /// Enable or disable compositor-side key repeat
+    ///
+    /// Disabled by default
+    ///
+    /// When enabled the compositor has to drive repeats by calling [`KeyboardHandle::input_repeat`],
+    /// for example with [`repeat::KeyRepeat`] helper.
+    #[instrument(parent = &self.arc.span, skip(self))]
+    pub fn set_compositor_side_repeat(&self, enabled: bool) {
+        let mut guard = self.arc.internal.lock().unwrap();
+        if guard.compositor_side_repeat == enabled {
+            return;
+        }
+        guard.compositor_side_repeat = enabled;
+        let mut input = self.arc.client_input.lock().unwrap();
+        input.compositor_side_repeat = enabled;
+        self.send_repeat_info(&input);
+    }
+
+    /// Whether compositor-side key repeat is enabled
+    pub fn is_compositor_side_repeat_on(&self) -> bool {
+        self.arc.internal.lock().unwrap().compositor_side_repeat
+    }
+
+    /// Send the current repeat info to all bound `wl_keyboard`s
+    fn send_repeat_info(&self, input: &ClientInput) {
         #[cfg(feature = "wayland_frontend")]
         for kbd in &*self.arc.known_kbds.lock().unwrap() {
             let Ok(kbd) = kbd.upgrade() else {
                 continue;
             };
             if kbd.version() >= 4 {
+                let (rate, delay) = input.client_repeat(kbd.version());
                 kbd.repeat_info(rate, delay);
             }
         }
+        #[cfg(not(feature = "wayland_frontend"))]
+        let _ = input;
     }
 
     /// Access the [`Serial`] of the last `keyboard_enter` event, if that focus is still active.
@@ -1435,7 +1725,7 @@ where
     /// **never** touched, so shortcut handling and physical-keyboard state are unaffected.
     /// `modifiers(0)` accompanies the injection keymap so any modifier the seat currently holds
     /// (e.g. a physically-held Shift) doesn't alter the injected characters.
-    pub fn inject_text_keysyms(&self, data: &mut D, keysyms: &[Keysym]) {
+    pub fn inject_text_keysyms(&self, data: &mut D, keysyms: &[Keysym], time: InputTime) {
         const FIRST: u32 = 9;
         let mut keycode_decls = String::new();
         let mut symbol_decls = String::new();
@@ -1499,12 +1789,15 @@ where
             let release = SERIAL_COUNTER.next_serial();
             if let Some((focus, _)) = guard.focus.as_mut() {
                 let handle = KeysymHandle { xkb: &xkb, keycode };
-                focus.key(&seat, data, handle, KeyState::Pressed, press, InputTime::now());
+                focus.key(&seat, data, handle, KeyState::Pressed, press, time);
             }
             if let Some((focus, _)) = guard.focus.as_mut() {
                 let handle = KeysymHandle { xkb: &xkb, keycode };
-                focus.key(&seat, data, handle, KeyState::Released, release, InputTime::now());
+                focus.key(&seat, data, handle, KeyState::Released, release, time);
             }
+            // We just sent Released, so protocol wise it can no longer be considered as pressed,
+            // even tho on the real keyboard nothing happened
+            guard.delivered_pressed_keys.remove(&keycode);
         }
 
         // Restore the seat keymap (and the seat's real modifier state) to the client.
@@ -1534,7 +1827,8 @@ where
 /// This inner handle is accessed from inside a keyboard grab logic, and directly
 /// sends event to the client
 pub struct KeyboardInnerHandle<'a, D: SeatHandler> {
-    inner: &'a mut KbdInternal<D>,
+    inner: &'a Mutex<KbdInternal<D>>,
+    grab_op: GrabOp<dyn KeyboardGrab<D>>,
     seat: &'a Seat<D>,
 }
 
@@ -1559,7 +1853,7 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         grab: G,
     ) {
         handler.unset(data);
-        self.inner.grab = GrabStatus::Active(serial, Box::new(grab));
+        self.grab_op = GrabOp::Set(serial, Box::new(grab));
     }
 
     /// Remove any current grab on this keyboard, resetting it to the default behavior
@@ -1574,17 +1868,17 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         restore_focus: bool,
     ) {
         handler.unset(data);
-        self.inner.grab = GrabStatus::None;
+        self.grab_op = GrabOp::Unset;
         // restore the focus
         if restore_focus {
-            let focus = self.inner.pending_focus.clone();
+            let focus = self.inner.lock().unwrap().pending_focus.clone();
             self.set_focus(data, focus, serial);
         }
     }
 
     /// Access the current focus of this keyboard
-    pub fn current_focus(&self) -> Option<&<D as SeatHandler>::KeyboardFocus> {
-        self.inner.focus.as_ref().map(|f| &f.0)
+    pub fn current_focus(&self) -> Option<<D as SeatHandler>::KeyboardFocus> {
+        self.inner.lock().unwrap().focus.as_ref().map(|f| f.0.clone())
     }
 
     /// Access the keymap file currently used by this keyboard.
@@ -1596,17 +1890,17 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         f(&keymap_file)
     }
 
-    /// Convert a given keycode as a [`KeysymHandle`] modified by this keyboards state
-    pub fn keysym_handle(&self, keycode: Keycode) -> KeysymHandle<'_> {
-        KeysymHandle {
-            keycode,
-            xkb: &self.inner.xkb,
-        }
+    /// Get the reference to the xkb state.
+    ///
+    /// This can be used with [`KeysymHandle::new`] to examine how a keycode is modified
+    /// by this keyboard's state
+    pub fn xkb(&self) -> Arc<Mutex<Xkb>> {
+        self.inner.lock().unwrap().xkb.clone()
     }
 
     /// Get the current modifiers state
     pub fn modifier_state(&self) -> ModifiersState {
-        self.inner.mods_state
+        self.inner.lock().unwrap().mods_state
     }
 
     /// Send the input to the focused keyboards
@@ -1619,7 +1913,10 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         serial: Serial,
         time: InputTime,
     ) {
-        let (focus, _) = match self.inner.focus.as_mut() {
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+
+        let (focus, _) = match inner.focus.as_mut() {
             Some(focus) => focus,
             None => return,
         };
@@ -1627,12 +1924,12 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         #[cfg(feature = "wayland_frontend")]
         if let Some(keyboard_handle) = self.seat.get_keyboard() {
             let keymap_file = keyboard_handle.arc.keymap.lock().unwrap();
-            let mods = self.inner.mods_state;
+            let mods = inner.mods_state;
             keyboard_handle.send_keymap(data, &Some(focus), &keymap_file, mods);
         }
 
         let key = KeysymHandle {
-            xkb: &self.inner.xkb,
+            xkb: &inner.xkb,
             keycode,
         };
 
@@ -1640,6 +1937,11 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         if let Some(mods) = modifiers {
             focus.modifiers(self.seat, data, mods, serial);
         }
+
+        match key_state {
+            KeyState::Pressed => inner.delivered_pressed_keys.insert(keycode),
+            KeyState::Released => inner.delivered_pressed_keys.remove(&keycode),
+        };
     }
 
     /// Iterate over the currently pressed keys.
@@ -1648,29 +1950,28 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         F: FnOnce(Vec<KeysymHandle<'_>>) -> R,
         R: 'static,
     {
+        let inner = self.inner.lock().unwrap();
+
+        let xkb = inner.xkb.clone();
+
+        // XXX use another helper function
+
         let handles = self
             .inner
+            .lock()
+            .unwrap()
             .pressed_keys
             .iter()
-            .map(|code| self.keysym_handle(*code))
+            .map(|code| KeysymHandle {
+                keycode: *code,
+                xkb: &xkb,
+            })
             .collect();
-        f(handles)
-    }
 
-    /// The forwarded held keys and modifier state to announce to a newly-focused target on a
-    /// focus change, from the seat's shared state.
-    fn focus_enter_state(&self) -> (Vec<KeysymHandle<'_>>, ModifiersState) {
-        (
-            self.inner
-                .forwarded_pressed_keys
-                .iter()
-                .map(|keycode| KeysymHandle {
-                    xkb: &self.inner.xkb,
-                    keycode: *keycode,
-                })
-                .collect(),
-            self.inner.mods_state,
-        )
+        // Don't hold inner lock across callback
+        drop(inner);
+
+        f(handles)
     }
 
     /// Set the current focus of this keyboard
@@ -1685,31 +1986,58 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         focus: Option<<D as SeatHandler>::KeyboardFocus>,
         serial: Serial,
     ) {
+        let mut inner = self.inner.lock().unwrap();
         if let Some(focus) = focus {
-            let old_focus = self.inner.focus.replace((focus.clone(), serial));
+            let old_focus = inner.focus.replace((focus.clone(), serial));
             match (focus, old_focus) {
                 (focus, Some((old_focus, _))) if focus == old_focus => {
                     trace!("Focus unchanged");
                 }
                 (focus, Some((old_focus, _))) => {
                     trace!("Focus set to new surface");
-                    let (keys, mods) = self.focus_enter_state();
+                    inner.delivered_pressed_keys = inner.forwarded_pressed_keys.clone();
+                    let (keys, mods) = inner.focus_enter_state();
 
                     focus.replace(old_focus, self.seat, data, keys, mods, serial);
                     data.focus_changed(self.seat, Some(&focus));
                 }
                 (focus, None) => {
-                    let (keys, mods) = self.focus_enter_state();
+                    inner.delivered_pressed_keys = inner.forwarded_pressed_keys.clone();
+                    let (keys, mods) = inner.focus_enter_state();
 
                     focus.enter(self.seat, data, keys, serial);
                     focus.modifiers(self.seat, data, mods, serial);
                     data.focus_changed(self.seat, Some(&focus));
                 }
             }
-        } else if let Some((old_focus, _)) = self.inner.focus.take() {
+        } else if let Some((old_focus, _)) = inner.focus.take() {
             trace!("Focus unset");
+            inner.delivered_pressed_keys.clear();
             old_focus.leave(self.seat, data, serial);
         }
+    }
+}
+
+impl<D: SeatHandler> KeyboardInnerHandle<'_, D> {
+    /// Send a compositor-side key repeat to the focused keyboards
+    pub fn input_repeat(&mut self, data: &mut D, keycode: Keycode, serial: Serial, time: InputTime) {
+        let inner = self.inner.lock().unwrap();
+        let Some((focus, _)) = inner.focus.as_ref() else {
+            return;
+        };
+
+        // The spec says:
+        // The key may only enter the repeated state after entering the pressed state and before entering the released state
+        if !inner.delivered_pressed_keys.contains(&keycode) {
+            debug!(?keycode, "Key repeat ignored, the key press was not delivered");
+            return;
+        }
+
+        let key = KeysymHandle {
+            xkb: &inner.xkb,
+            keycode,
+        };
+        focus.key_repeat(self.seat, data, key, serial, time);
     }
 }
 
@@ -1730,6 +2058,17 @@ impl<D: SeatHandler + 'static> KeyboardGrab<D> for DefaultGrab {
         handle.input(data, keycode, state, modifiers, serial, time)
     }
 
+    fn input_repeat(
+        &mut self,
+        data: &mut D,
+        handle: &mut KeyboardInnerHandle<'_, D>,
+        keycode: Keycode,
+        serial: Serial,
+        time: InputTime,
+    ) {
+        handle.input_repeat(data, keycode, serial, time)
+    }
+
     fn set_focus(
         &mut self,
         data: &mut D,
@@ -1745,4 +2084,107 @@ impl<D: SeatHandler + 'static> KeyboardGrab<D> for DefaultGrab {
     }
 
     fn unset(&mut self, _data: &mut D) {}
+}
+
+#[cfg(all(test, feature = "wayland_frontend"))]
+mod focus_lock_tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::*;
+    use crate::input::{SeatState, pointer::*, touch::*};
+
+    struct State(SeatState<State>);
+
+    /// Changes the client input from the focus callbacks, as activating or
+    /// deactivating an input method's keyboard filter does.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Focus;
+
+    impl IsAlive for Focus {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    fn update_client_input(seat: &Seat<State>) {
+        seat.get_keyboard().unwrap().update_client_input(|_| true);
+    }
+
+    impl KeyboardTarget<State> for Focus {
+        fn enter(&self, seat: &Seat<State>, _: &mut State, _: Vec<KeysymHandle<'_>>, _: Serial) {
+            update_client_input(seat);
+        }
+        fn leave(&self, seat: &Seat<State>, _: &mut State, _: Serial) {
+            update_client_input(seat);
+        }
+        fn key(
+            &self,
+            _: &Seat<State>,
+            _: &mut State,
+            _: KeysymHandle<'_>,
+            _: KeyState,
+            _: Serial,
+            _: InputTime,
+        ) {
+        }
+        fn key_repeat(&self, _: &Seat<State>, _: &mut State, _: KeysymHandle<'_>, _: Serial, _: InputTime) {}
+        fn modifiers(&self, _: &Seat<State>, _: &mut State, _: ModifiersState, _: Serial) {}
+    }
+
+    impl PointerTarget<State> for Focus {
+        fn enter(&self, _: &Seat<State>, _: &mut State, _: &crate::input::pointer::MotionEvent) {}
+        fn motion(&self, _: &Seat<State>, _: &mut State, _: &crate::input::pointer::MotionEvent) {}
+        fn relative_motion(&self, _: &Seat<State>, _: &mut State, _: &RelativeMotionEvent) {}
+        fn button(&self, _: &Seat<State>, _: &mut State, _: &ButtonEvent) {}
+        fn axis(&self, _: &Seat<State>, _: &mut State, _: AxisFrame) {}
+        fn frame(&self, _: &Seat<State>, _: &mut State) {}
+        fn gesture_swipe_begin(&self, _: &Seat<State>, _: &mut State, _: &GestureSwipeBeginEvent) {}
+        fn gesture_swipe_update(&self, _: &Seat<State>, _: &mut State, _: &GestureSwipeUpdateEvent) {}
+        fn gesture_swipe_end(&self, _: &Seat<State>, _: &mut State, _: &GestureSwipeEndEvent) {}
+        fn gesture_pinch_begin(&self, _: &Seat<State>, _: &mut State, _: &GesturePinchBeginEvent) {}
+        fn gesture_pinch_update(&self, _: &Seat<State>, _: &mut State, _: &GesturePinchUpdateEvent) {}
+        fn gesture_pinch_end(&self, _: &Seat<State>, _: &mut State, _: &GesturePinchEndEvent) {}
+        fn gesture_hold_begin(&self, _: &Seat<State>, _: &mut State, _: &GestureHoldBeginEvent) {}
+        fn gesture_hold_end(&self, _: &Seat<State>, _: &mut State, _: &GestureHoldEndEvent) {}
+        fn leave(&self, _: &Seat<State>, _: &mut State, _: Serial, _: InputTime) {}
+    }
+
+    impl TouchTarget<State> for Focus {
+        fn down(&self, _: &Seat<State>, _: &mut State, _: &DownEvent) {}
+        fn up(&self, _: &Seat<State>, _: &mut State, _: &UpEvent) {}
+        fn motion(&self, _: &Seat<State>, _: &mut State, _: &crate::input::touch::MotionEvent) {}
+        fn frame(&self, _: &Seat<State>, _: &mut State, _: FrameMarker) {}
+        fn cancel(&self, _: &Seat<State>, _: &mut State, _: FrameMarker) {}
+        fn shape(&self, _: &Seat<State>, _: &mut State, _: &ShapeEvent) {}
+        fn orientation(&self, _: &Seat<State>, _: &mut State, _: &OrientationEvent) {}
+        fn last_frame(&self, _: &Seat<State>, _: &mut State) -> Option<FrameMarker> {
+            None
+        }
+    }
+
+    impl SeatHandler for State {
+        type KeyboardFocus = Focus;
+        type PointerFocus = Focus;
+        type TouchFocus = Focus;
+
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.0
+        }
+    }
+
+    #[test]
+    fn focus_change_may_update_client_input() {
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut state = State(SeatState::new());
+            let mut seat = state.0.new_seat("test");
+            let keyboard = seat.add_keyboard(XkbConfig::default(), 200, 25).unwrap();
+            keyboard.set_focus(&mut state, Some(Focus), SERIAL_COUNTER.next_serial());
+            keyboard.set_focus(&mut state, None, SERIAL_COUNTER.next_serial());
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("focus change deadlocked");
+    }
 }

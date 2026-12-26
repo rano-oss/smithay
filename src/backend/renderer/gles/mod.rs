@@ -937,7 +937,11 @@ impl ImportMemWl for GlesRenderer {
                 surface_lock
                     .as_ref()
                     .and_then(|cache| cache.get(&id).cloned())
-                    .filter(|texture| texture.size == (width, height).into())
+                    .filter(|texture| {
+                        texture.size == (width, height).into()
+                            && texture.format == Some(internal_format)
+                            && texture.has_alpha == has_alpha
+                    })
                     .unwrap_or_else(|| {
                         let mut tex = 0;
                         unsafe { self.gl.GenTextures(1, &mut tex) };
@@ -2565,7 +2569,9 @@ impl GlesFrame<'_, '_> {
             self.renderer.gl.Disable(ffi::BLEND);
         }
 
-        if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0 {
+        if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0
+            && self.renderer.capabilities.contains(&Capability::Fencing)
+        {
             sync_lock.update_write(&self.renderer.gl);
         }
 
@@ -2790,7 +2796,7 @@ impl GlesFrame<'_, '_> {
 
         let mut tex_mat = build_texture_mat(src, dest, tex_size, transform);
         if texture.0.y_inverted {
-            tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]) * tex_mat;
+            tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0]) * tex_mat;
         }
 
         let render_texture = |renderer: &mut Self, damage: &[Rectangle<i32, Physical>]| {

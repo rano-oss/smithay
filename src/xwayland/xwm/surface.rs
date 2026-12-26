@@ -98,6 +98,16 @@ pub enum PingError {
     Connection(#[from] ConnectionError),
 }
 
+/// Describes which space the surface is assigned to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceAssignment {
+    /// The surface is on a single space, identified by the specified index
+    Single(u32),
+    /// The surface is shown on all spaces
+    All,
+}
+
+pub(super) const SPACE_ASSIGNMENT_ALL: u32 = 0xffffffff;
 const DEFAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 // From http://fishsoup.net/misc/wm-spec-synchronization.html
 //   "If the client is continually redrawing, then the last seen value may be out of date when the
@@ -167,6 +177,7 @@ pub(crate) struct SharedSurfaceState {
     motif_hints: MwmHints,
     window_type: Vec<Atom>,
     pub(crate) opacity: Option<u32>,
+    space_assignment: Option<SpaceAssignment>,
     opaque_region: Option<RegionAttributes>,
     opaque_region_dirty: bool,
     frame_extents: FrameExtents<i32, Physical>,
@@ -375,6 +386,7 @@ impl X11Surface {
                 motif_hints: MwmHints::default(),
                 window_type: Vec::new(),
                 opacity: None,
+                space_assignment: None,
                 opaque_region: None,
                 opaque_region_dirty: true,
                 frame_extents: Default::default(),
@@ -883,7 +895,7 @@ impl X11Surface {
     /// Note that XWayland will only set this if it was unable to bind the
     /// [xwayland shell](crate::wayland::xwayland_shell) protocol on the wayland
     /// side.
-    #[deprecated = "Since XWayland 23.1, the recommended approach is to use [wl_surface_serial] and the [xwayland shell](crate::wayland::xwayland_shell) protocol on the wayland side to match X11 windows."]
+    #[deprecated = "Since XWayland 23.1, the recommended approach is to use [wl_surface_serial](X11Surface::wl_surface_serial) and the [xwayland shell](crate::wayland::xwayland_shell) protocol on the wayland side to match X11 windows."]
     pub fn wl_surface_id(&self) -> Option<u32> {
         self.state.lock().unwrap().wl_surface_id
     }
@@ -1262,7 +1274,8 @@ impl X11Surface {
 
     /// Returns if the window is sticky.
     ///
-    /// This is usually used to mean that the window should be shown on all workspaces.
+    /// If the compositor supports virtual desktops and panning, the surface should be kept in the
+    /// same spot on the monitor when panning.
     pub fn is_sticky(&self) -> bool {
         self.state
             .lock()
@@ -1287,6 +1300,14 @@ impl X11Surface {
             .unwrap()
             .net_state
             .contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION)
+    }
+
+    /// Returns which space the window is on.
+    ///
+    /// This can also be read at map time to see which space the client has requested the window
+    /// initially be shown on.
+    pub fn space_assignment(&self) -> Option<SpaceAssignment> {
+        self.state.lock().unwrap().space_assignment
     }
 
     /// Returns true if the window is client-side decorated
@@ -1421,7 +1442,8 @@ impl X11Surface {
 
     /// Sets the window's sticky state.
     ///
-    /// This is usually used to mean that the window should be shown on all workspaces.
+    /// If the compositor supports virtual desktops and panning, the surface should be kept in the
+    /// same spot on the monitor when panning.
     pub fn set_sticky(&self, sticky: bool) -> Result<(), ConnectionError> {
         if sticky {
             self.change_net_state(&[self.atoms._NET_WM_STATE_STICKY], &[])?;
@@ -1451,6 +1473,32 @@ impl X11Surface {
             self.change_net_state(&[], &[self.atoms._NET_WM_STATE_DEMANDS_ATTENTION])?;
         }
         Ok(())
+    }
+
+    /// Sets which space the window is on, or `None` to unset.
+    pub fn set_space_assignment(&self, assignment: Option<SpaceAssignment>) -> Result<(), ConnectionError> {
+        if let Some(conn) = self.conn.upgrade() {
+            if let Some(assignment) = assignment {
+                let val = match assignment {
+                    SpaceAssignment::Single(val) => val,
+                    SpaceAssignment::All => SPACE_ASSIGNMENT_ALL,
+                };
+                conn.change_property32(
+                    PropMode::REPLACE,
+                    self.window,
+                    self.atoms._NET_WM_DESKTOP,
+                    AtomEnum::CARDINAL,
+                    &[val],
+                )?;
+            } else {
+                conn.delete_property(self.window, self.atoms._NET_WM_DESKTOP)?;
+            }
+            conn.flush()?;
+            self.state.lock().unwrap().space_assignment = assignment;
+            Ok(())
+        } else {
+            Err(ConnectionError::UnknownError)
+        }
     }
 
     /// Returns the reported window type of the underlying X11 window if set.
@@ -1738,6 +1786,16 @@ impl X11Surface {
     fn update_toolkit_frame_extents(&self) -> Result<(), ConnectionError> {
         let frame_extents = self.fetch_gtk_frame_extents()?.unwrap_or_default();
         self.state.lock().unwrap().frame_extents = frame_extents;
+        Ok(())
+    }
+
+    pub(super) fn update_net_wm_desktop(&self) -> Result<(), ConnectionError> {
+        let space_assignment = match self.read_window_property_u32(self.atoms._NET_WM_DESKTOP)? {
+            Some(SPACE_ASSIGNMENT_ALL) => Some(SpaceAssignment::All),
+            Some(val) => Some(SpaceAssignment::Single(val)),
+            None => None,
+        };
+        self.state.lock().unwrap().space_assignment = space_assignment;
         Ok(())
     }
 
@@ -2237,6 +2295,20 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
         }
     }
 
+    fn key_repeat(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        key: KeysymHandle<'_>,
+        serial: Serial,
+        time: InputTime,
+    ) {
+        let xstate = self.state.lock().unwrap();
+        if let Some(surface) = xstate.wl_surface.as_ref() {
+            KeyboardTarget::key_repeat(surface, seat, data, key, serial, time)
+        }
+    }
+
     fn modifiers(&self, seat: &Seat<D>, data: &mut D, modifiers: ModifiersState, serial: Serial) {
         let mut state = self.state.lock().unwrap();
         if let Some(surface) = state.wl_surface.as_ref() {
@@ -2516,7 +2588,9 @@ fn fetch_opaque_regions(
 
                 values
                     .collect::<Vec<_>>()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|rect_values| {
                         let phys_rect = Rectangle::<i32, Physical>::new(
                             (rect_values[0] as i32, rect_values[1] as i32).into(),
